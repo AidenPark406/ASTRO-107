@@ -1,0 +1,243 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>BH Platformer (p5.js)</title>
+  <style>
+    body { margin: 0; background: #111; color: #eee; font-family: sans-serif; }
+    canvas { display: block; margin: 0 auto; }
+  </style>
+</head>
+<body>
+  <!-- p5.js CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/p5@1.9.4/lib/p5.min.js"></script>
+
+  <script>
+    // --- Black hole / time dilation parameters ---
+    // We'll treat the black hole as a point at x = 0 (left side).
+    let rs = 150;        // "event horizon radius" in pixels (bigger => more massive BH)
+    let orbit_limit = 850;
+    let bhX = 0;
+
+    // Player
+    let px = 600, py = 200;
+    let vx = 0, vy = 0;
+    let onGround = false;
+
+    // Jump forgiveness
+    let coyoteFrames = 0;          // how many frames you can still jump after leaving ground
+    const COYOTE_MAX = 10;         // ~0.16s at 60fps
+    let jumpBufferFrames = 0;      // how many frames a queued jump is remembered
+    const JUMP_BUFFER_MAX = 10;
+
+    let jumpHeld = false;          // for variable jump height
+
+    // World physics (base)
+    const BASE_GRAV = 0.9;
+    const BASE_RUN  = 5.0;
+    const BASE_JUMP = 14.0;
+
+    // Movement tuning (change these freely)
+    let MOVE_ACCEL = 1;     // <--- main knob: lower = less responsive, higher = snappier
+    let MAX_SPEED  = 10.0;     // caps how fast you can run
+    let FRICTION   = 0.99;    // closer to 1 = more slippery, lower = more “sticky”
+
+    // Simple platforms
+    const platforms = [
+      {x: -2000, y: 360, w: 5000, h: 60}, // huge floor, extends off-screen both sides      {x: 260, y: 290, w: 140, h: 18},
+      {x: 480, y: 240, w: 140, h: 18},
+      {x: 680, y: 200, w: 160, h: 18},
+    ];
+
+    function setup() {
+      createCanvas(900, 400);
+    }
+
+    function dilationFactor(r) {
+      // Clamp r so we never take sqrt of negative or divide by 0
+      // r must always be > rs in this simplified model.
+      const safeR = max(r, rs + 5);
+      // gravitational time dilation factor (local vs far): sqrt(1 - rs/r)
+      return sqrt(1 - rs / safeR);
+    }
+
+    function drawBH() {
+      // Event horizon
+      noFill();
+      stroke(180);
+      strokeWeight(2);
+      circle(bhX, height/2, rs*2);
+
+      // A simple accretion glow
+      noStroke();
+      for (let i = 0; i < 18; i++) {
+        let a = map(i, 0, 17, 60, 0);
+        fill(255, 160, 60, a);
+        circle(bhX, height/2, rs*2 + i*18);
+      }
+    }
+
+    function drawPlatforms(dilation) {
+      // Platforms move "with the slowed world" (optional flavor)
+      // Here we keep them static for now; you can animate later and multiply by dilation.
+      fill(220);
+      noStroke();
+      for (const p of platforms) rect(p.x, p.y, p.w, p.h);
+    }
+
+    function collidePlatforms() {
+      onGround = false;
+      for (const p of platforms) {
+        const withinX = px >= p.x && px <= p.x + p.w;
+        const feetY = py + 20;
+        const wasAbove = (py + 20 - vy) <= p.y; // previous frame feet position
+        if (withinX && feetY >= p.y && feetY <= p.y + p.h && wasAbove && vy >= 0) {
+          py = p.y - 20;
+          vy = 0;
+          onGround = true;
+        }
+      }
+      if (onGround) coyoteFrames = COYOTE_MAX;
+      else coyoteFrames = max(0, coyoteFrames - 1);
+    }
+
+    function drawHUD(r, dilation) {
+      fill(240);
+      noStroke();
+      textSize(14);
+      text(`r = ${r.toFixed(1)} px   rs = ${rs}`, 12, 20);
+      text(`time dilation factor sqrt(1 - rs/r) = ${dilation.toFixed(3)} (smaller = slower near BH)`, 12, 40);
+      text(`Controls: A/D move, W/Space jump. Don’t cross the event horizon!`, 12, 60);
+
+      // A simple "redshift" color indicator: closer => redder
+      const t = constrain(map(r, rs+5, 600, 0, 1), 0, 1);
+      const col = lerpColor(color(255, 80, 80), color(120, 180, 255), t);
+      fill(col);
+      rect(12, 75, 220, 10);
+      fill(240);
+      text("signal color (redshift)", 240, 85);
+    }
+
+    function draw() {
+      background(15);
+
+      // Distance from BH (center at x=0, y=height/2)
+      const r = dist(px, py, bhX, height/2);
+
+      // Dilation factor in [0,1). Near BH -> approaches 0.
+      const dilation = dilationFactor(r);
+
+      // Apply physics scaling:
+      // - world speeds & your motion slow with dilation
+      // - gravity gets effectively stronger as you go deeper (simple model)
+      const far = farFactor(r); // 0..1 (far = 1)
+
+        // Movement: still slows near BH, but not too extreme
+        const runSpeed  = lerp(0.7, 1.0, far);  // far=1 -> 1.0, near=0 -> 0.7     // far away = faster
+        const gravity   = BASE_GRAV * lerp(1.35, 0.75, far);    // far away = lighter gravity
+        const jumpSpeed = BASE_JUMP * lerp(0.75, 1.55, far);    // far away = BIG jumps
+
+// Gentle black hole pull toward x=0 (left). Easy to overcome.
+// Slightly stronger near BH, weaker far.
+const pull = lerp(0.06, 0.18, 1 - far);  // near BH ~0.18 px/frame^2, far ~0.06
+      // Death condition (crossing event horizon)
+      if (r <= rs) {
+        background(0);
+        fill(255);
+        textSize(28);
+        textAlign(CENTER, CENTER);
+        text("Crossed the event horizon.\nGame Over.", width/2, height/2);
+        noLoop();
+        return;
+      }
+
+      // Fell out of orbit (too far)
+        if (r >= orbit_limit) {
+        background(0);
+        fill(255);
+        textSize(28);
+        textAlign(CENTER, CENTER);
+        text("You fell out of orbit.", width / 2, height / 2);
+        textSize(14);
+        text("r got too large (drifted too far from the black hole).", width / 2, height / 2 + 50);
+        noLoop();
+        return;
+}
+
+      // Input
+      vx -= pull; // passive drift toward the black hole      if (keyIsDown(65)) vx -= runSpeed; // A
+        let dir = 0;
+        if (keyIsDown(65)) dir -= 1; // A
+        if (keyIsDown(68)) dir += 1; // D
+
+        // Apply acceleration toward desired direction (scaled by runSpeed)
+        vx += dir * MOVE_ACCEL * runSpeed;
+
+        // Passive BH pull should also be acceleration (not direct velocity)
+        vx -= pull;
+
+        // Friction and speed cap
+        vx *= FRICTION;
+        vx = constrain(vx, -MAX_SPEED * runSpeed, MAX_SPEED * runSpeed);
+      // Jump (W or Space)
+      // --- Jump buffer (press jump slightly early) ---
+        const jumpKeyDown = keyIsDown(87) || keyIsDown(32); // W or Space
+
+        if (jumpKeyDown && !jumpHeld) {
+        jumpBufferFrames = JUMP_BUFFER_MAX; // queue a jump
+        }
+        jumpHeld = jumpKeyDown;
+
+        jumpBufferFrames = max(0, jumpBufferFrames - 1);
+
+        // --- Perform jump if queued + either grounded or within coyote time ---
+        const canJump = (onGround || coyoteFrames > 0);
+
+        if (jumpBufferFrames > 0 && canJump) {
+        vy = -jumpSpeed;
+        onGround = false;
+        coyoteFrames = 0;
+        jumpBufferFrames = 0;
+        }
+
+// --- Variable jump height: if you release jump early, cut upward velocity ---
+if (!jumpKeyDown && vy < 0) {
+  vy *= 0.85; // tune 0.85–0.92; lower = more “tap jump”
+}
+
+      // Integrate motion
+      vy += gravity;
+      px += vx;
+      py += vy;
+
+      // World bounds
+      px = constrain(px, 0, width);
+      py = constrain(py, 0, height);
+
+      // Collisions
+      collidePlatforms();
+
+      // Draw scene
+      drawBH();
+      drawPlatforms(dilation);
+
+      // Player
+      fill(80, 200, 255);
+      noStroke();
+      rectMode(CENTER);
+      rect(px, py, 20, 40);
+      rectMode(CORNER);
+
+      // HUD
+      drawHUD(r, dilation);
+    }
+
+    function clamp01(x) { return constrain(x, 0, 1); }
+        // 0 near horizon, 1 far away
+        function farFactor(r) {
+        // tune 800 to match your canvas/level size
+        return clamp01((r - (rs + 5)) / 800);
+    }
+  </script>
+</body>
+</html>
